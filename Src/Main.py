@@ -52,59 +52,9 @@ class AdvancedFileCorruptor:
         shutil.copy2(input_path, temp_path)
         return temp_path
     
-    def corrupt_random_bytes(self, file, positions):
-        """随机字节损坏模式"""
-        for i, pos in enumerate(positions):
-            file.seek(pos)
-            file.write(bytes([random.randint(0, 255)]))
-            
-            if i % 1000 == 0 or i == len(positions) - 1:
-                progress = (i + 1) / len(positions) * 100
-                print(f"\r进度: {progress:.1f}% [{i+1}/{len(positions)}]", end="", flush=True)
-    
-    def corrupt_zero_bytes(self, file, positions):
-        """置零损坏模式"""
-        for i, pos in enumerate(positions):
-            file.seek(pos)
-            file.write(b'\x00')
-            
-            if i % 1000 == 0 or i == len(positions) - 1:
-                progress = (i + 1) / len(positions) * 100
-                print(f"\r进度: {progress:.1f}% [{i+1}/{len(positions)}]", end="", flush=True)
-    
-    def corrupt_flip_bits(self, file, positions):
-        """位翻转损坏模式"""
-        for i, pos in enumerate(positions):
-            file.seek(pos)
-            original_byte = file.read(1)
-            if original_byte:
-                # 随机翻转一位
-                original = original_byte[0]
-                bit_to_flip = 1 << random.randint(0, 7)
-                flipped = original ^ bit_to_flip
-                file.seek(pos)
-                file.write(bytes([flipped]))
-            
-            if i % 1000 == 0 or i == len(positions) - 1:
-                progress = (i + 1) / len(positions) * 100
-                print(f"\r进度: {progress:.1f}% [{i+1}/{len(positions)}]", end="", flush=True)
-    
-    def corrupt_pattern(self, file, positions):
-        """模式损坏"""
-        pattern = bytes([0xDE, 0xAD, 0xBE, 0xEF])
-        pattern_length = len(pattern)
-        
-        for i, pos in enumerate(positions):
-            file.seek(pos)
-            pattern_index = i % pattern_length
-            file.write(bytes([pattern[pattern_index]]))
-            
-            if i % 1000 == 0 or i == len(positions) - 1:
-                progress = (i + 1) / len(positions) * 100
-                print(f"\r进度: {progress:.1f}% [{i+1}/{len(positions)}]", end="", flush=True)
-    
     def corrupt_file(self, input_path, output_path, corruption_percent, 
-                    seed=None, mode="random", block_size=1, progress_callback=None):
+                    seed=None, mode="random", block_size=1, random_block_size=False,
+                    max_block_size=None, progress_callback=None):
         """
         文件损坏函数
         
@@ -115,6 +65,8 @@ class AdvancedFileCorruptor:
             seed: 随机种子
             mode: 损坏模式 (random/zero/flip/pattern)
             block_size: 损坏块大小（字节）
+            random_block_size: 是否使用随机块大小
+            max_block_size: 随机块的最大大小（仅在random_block_size=True时有效）
             progress_callback: 进度回调函数(当前, 总数)
         """
         # 验证参数
@@ -132,12 +84,18 @@ class AdvancedFileCorruptor:
         try:
             # 计算损坏参数
             bytes_to_corrupt = int(file_size * corruption_percent / 100)
-            max_positions = file_size - block_size + 1
-            num_blocks = min(bytes_to_corrupt // block_size, max_positions)
             
-            # 选择要损坏的随机位置
-            positions = random.sample(range(0, max_positions, block_size), num_blocks)
-            positions.sort()
+            if random_block_size:
+                # 随机块大小模式
+                positions = self._generate_random_block_positions(
+                    file_size, bytes_to_corrupt, block_size, max_block_size
+                )
+            else:
+                # 固定块大小模式
+                max_positions = file_size - block_size + 1
+                num_blocks = min(bytes_to_corrupt // block_size, max_positions)
+                positions = random.sample(range(0, max_positions, block_size), num_blocks)
+                positions.sort()
             
             with open(temp_path, "r+b") as file:
                 # 根据模式选择损坏方法
@@ -159,6 +117,68 @@ class AdvancedFileCorruptor:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
             raise e
+    
+    def _generate_random_block_positions(self, file_size, bytes_to_corrupt, min_block_size, max_block_size):
+        """
+        生成随机块大小的位置列表
+        返回: 每个要损坏的字节位置列表
+        """
+        if max_block_size is None:
+            max_block_size = min(1024, file_size // 10)  # 默认最大块大小
+        
+        max_block_size = max(min_block_size, min(max_block_size, file_size))
+        
+        positions = []
+        remaining_bytes = bytes_to_corrupt
+        used_ranges = []  # 记录已使用的范围，避免重叠
+        
+        while remaining_bytes > 0 and len(positions) < file_size:
+            # 随机选择块大小
+            current_block_size = random.randint(min_block_size, max_block_size)
+            current_block_size = min(current_block_size, remaining_bytes)
+            
+            # 寻找可用的起始位置
+            max_start = file_size - current_block_size
+            if max_start < 0:
+                break
+            
+            # 尝试找到一个不重叠的位置
+            attempts = 0
+            max_attempts = 100
+            found = False
+            
+            while attempts < max_attempts and not found:
+                start_pos = random.randint(0, max_start)
+                end_pos = start_pos + current_block_size
+                
+                # 检查是否与已使用的范围重叠
+                overlap = False
+                for used_start, used_end in used_ranges:
+                    if not (end_pos <= used_start or start_pos >= used_end):
+                        overlap = True
+                        break
+                
+                if not overlap:
+                    # 添加该范围内的所有位置
+                    for pos in range(start_pos, end_pos):
+                        if pos < file_size:
+                            positions.append(pos)
+                    used_ranges.append((start_pos, end_pos))
+                    remaining_bytes -= current_block_size
+                    found = True
+                
+                attempts += 1
+            
+            if not found:
+                # 如果找不到不重叠的位置，减少块大小继续尝试
+                if max_block_size > min_block_size:
+                    max_block_size = max(min_block_size, max_block_size // 2)
+                else:
+                    break
+        
+        positions = list(set(positions))  # 去重
+        positions.sort()
+        return positions
     
     def _write_random_byte(self, file, pos):
         """写入随机字节"""
@@ -190,10 +210,7 @@ class AdvancedFileCorruptor:
     def _corrupt_with_callback(self, file, positions, corrupt_func, progress_callback):
         """带回调的损坏处理"""
         for i, pos in enumerate(positions):
-            if CorruptionMode(self.mode) == CorruptionMode.PATTERN:
-                corrupt_func(file, pos, i)
-            else:
-                corrupt_func(file, pos)
+            corrupt_func(file, pos)
             
             if progress_callback and (i % 100 == 0 or i == len(positions) - 1):
                 progress_callback(i + 1, len(positions))
@@ -262,7 +279,7 @@ class CorruptorGUI:
             progress = pyqtSignal(int, int)
             
             def __init__(self, corruptor, input_path, output_path, corruption_percent, 
-                         seed, mode, block_size):
+                         seed, mode, block_size, random_block_size, max_block_size):
                 super().__init__()
                 self.corruptor = corruptor
                 self.input_path = input_path
@@ -271,6 +288,8 @@ class CorruptorGUI:
                 self.seed = seed
                 self.mode = mode
                 self.block_size = block_size
+                self.random_block_size = random_block_size
+                self.max_block_size = max_block_size
                 self._is_running = True
             
             def run(self):
@@ -283,7 +302,8 @@ class CorruptorGUI:
                     
                     count, used_seed = self.corruptor.corrupt_file(
                         self.input_path, self.output_path, self.corruption_percent,
-                        self.seed, self.mode, self.block_size, progress_callback
+                        self.seed, self.mode, self.block_size, self.random_block_size,
+                        self.max_block_size, progress_callback
                     )
                     
                     if self._is_running:
@@ -304,7 +324,7 @@ class CorruptorGUI:
                 self.init_ui()
             
             def init_ui(self):
-                self.setWindowTitle("文件损坏器")
+                self.setWindowTitle("文件损坏模拟器")
                 self.setMinimumWidth(600)
                 
                 # 中央部件
@@ -315,7 +335,7 @@ class CorruptorGUI:
                 layout.setContentsMargins(20, 20, 20, 20)
                 
                 # 标题
-                title = QLabel("文件损坏器")
+                title = QLabel("文件损坏模拟器")
                 title_font = QFont()
                 title_font.setPointSize(16)
                 title_font.setBold(True)
@@ -374,8 +394,24 @@ class CorruptorGUI:
                 self.block_spin.setSuffix(" 字节")
                 param_layout.addWidget(self.block_spin, 2, 1)
                 
+                # 随机块大小选项
+                self.random_block_check = QCheckBox("使用随机块大小")
+                self.random_block_check.setChecked(False)
+                self.random_block_check.toggled.connect(self.toggle_random_block)
+                param_layout.addWidget(self.random_block_check, 3, 0)
+                
+                # 最大块大小
+                self.max_block_label = QLabel("最大块大小:")
+                self.max_block_spin = QSpinBox()
+                self.max_block_spin.setRange(1, 65536)
+                self.max_block_spin.setValue(1024)
+                self.max_block_spin.setSuffix(" 字节")
+                self.max_block_spin.setEnabled(False)
+                param_layout.addWidget(self.max_block_label, 4, 0)
+                param_layout.addWidget(self.max_block_spin, 4, 1)
+                
                 # 随机种子
-                param_layout.addWidget(QLabel("随机种子:"), 3, 0)
+                param_layout.addWidget(QLabel("随机种子:"), 5, 0)
                 seed_layout = QHBoxLayout()
                 self.seed_spin = QSpinBox()
                 self.seed_spin.setRange(0, 2147483647)
@@ -386,7 +422,7 @@ class CorruptorGUI:
                 self.toggle_seed(False)
                 seed_layout.addWidget(self.seed_spin)
                 seed_layout.addWidget(self.seed_check)
-                param_layout.addLayout(seed_layout, 3, 1)
+                param_layout.addLayout(seed_layout, 5, 1)
                 
                 param_group.setLayout(param_layout)
                 layout.addWidget(param_group)
@@ -424,6 +460,14 @@ class CorruptorGUI:
             
             def toggle_seed(self, checked):
                 self.seed_spin.setEnabled(checked)
+            
+            def toggle_random_block(self, checked):
+                self.max_block_spin.setEnabled(checked)
+                self.max_block_label.setEnabled(checked)
+                if checked:
+                    self.block_spin.setSuffix(" (最小)")
+                else:
+                    self.block_spin.setSuffix(" 字节")
             
             def browse_input(self):
                 file_path, _ = QFileDialog.getOpenFileName(self, "选择输入文件")
@@ -477,12 +521,18 @@ class CorruptorGUI:
                 mode = self.mode_combo.currentText()
                 percent = self.percent_spin.value()
                 block_size = self.block_spin.value()
+                random_block_size = self.random_block_check.isChecked()
+                max_block_size = self.max_block_spin.value() if random_block_size else None
                 seed = self.seed_spin.value() if self.seed_check.isChecked() else None
                 
                 self.log(f"开始损坏文件...")
                 self.log(f"输入: {input_path}")
                 self.log(f"输出: {output_path}")
-                self.log(f"模式: {mode}, 百分比: {percent}%, 块大小: {block_size}")
+                self.log(f"模式: {mode}, 百分比: {percent}%")
+                if random_block_size:
+                    self.log(f"随机块大小: {block_size} - {max_block_size} 字节")
+                else:
+                    self.log(f"固定块大小: {block_size} 字节")
                 
                 self.start_btn.setEnabled(False)
                 self.progress_bar.setVisible(True)
@@ -490,7 +540,7 @@ class CorruptorGUI:
                 
                 self.worker = CorruptorWorker(
                     self.parent_gui.corruptor, input_path, output_path,
-                    percent, seed, mode, block_size
+                    percent, seed, mode, block_size, random_block_size, max_block_size
                 )
                 self.worker.progress.connect(self.update_progress)
                 self.worker.finished.connect(self.on_finished)
@@ -519,6 +569,35 @@ class CorruptorGUI:
         return MainWindow(self)
 
 
+def print_help():
+    """打印帮助信息"""
+    print("""
+文件损坏模拟器
+
+用法:
+    python Main.py <输入文件> <输出文件> <损坏百分比> [选项]
+    python Main.py                                    # 启动GUI模式
+
+参数:
+    输入文件路径      - 要损坏的源文件路径
+    输出文件路径      - 损坏后的文件保存路径  
+    损坏百分比        - 0-100之间的数字
+
+选项:
+    --seed SEED              - 随机种子（确保可重复性）
+    --mode MODE              - 损坏模式: random, zero, flip, pattern (默认: random)
+    --block-size N           - 损坏块大小，字节 (默认: 1)
+    --random-block-size      - 使用随机块大小
+    --max-block-size N       - 随机块的最大大小 (默认: 1024)
+
+示例:
+    python Main.py input.bin output.bin 10
+    python Main.py input.jpg output.jpg 5 --seed 12345 --mode zero
+    python Main.py data.dat corrupted.dat 20 --mode flip --block-size 4
+    python Main.py data.dat corrupted.dat 15 --random-block-size --max-block-size 512
+""")
+
+
 def main():
     # 检查是否有命令行参数
     if len(sys.argv) < 4:
@@ -532,12 +611,24 @@ def main():
     # 解析参数
     input_path = sys.argv[1]
     output_path = sys.argv[2]
-    corruption_percent = float(sys.argv[3])
+    
+    # 检查帮助
+    if input_path in ("-h", "--help", "/?"):
+        print_help()
+        return 0
+    
+    try:
+        corruption_percent = float(sys.argv[3])
+    except ValueError:
+        print(f"错误: 损坏百分比必须是数字", file=sys.stderr)
+        return 1
     
     # 解析可选参数
     seed = None
     mode = "random"
     block_size = 1
+    random_block_size = False
+    max_block_size = None
     
     i = 4
     while i < len(sys.argv):
@@ -550,16 +641,29 @@ def main():
         elif sys.argv[i] == "--block-size" and i + 1 < len(sys.argv):
             block_size = int(sys.argv[i + 1])
             i += 2
+        elif sys.argv[i] == "--random-block-size":
+            random_block_size = True
+            i += 1
+        elif sys.argv[i] == "--max-block-size" and i + 1 < len(sys.argv):
+            max_block_size = int(sys.argv[i + 1])
+            i += 2
+        elif sys.argv[i] in ("-h", "--help"):
+            print_help()
+            return 0
         else:
             i += 1
     
     try:
         corruptor.mode = mode
-        count, used_seed = corruptor.corrupt_file(input_path, output_path, corruption_percent, 
-                                                   seed, mode, block_size)
+        count, used_seed = corruptor.corrupt_file(
+            input_path, output_path, corruption_percent, 
+            seed, mode, block_size, random_block_size, max_block_size
+        )
         print(f"\n文件损坏完成: {output_path}")
         print(f"成功损坏 {count} 个位置")
         print(f"使用的随机种子: {used_seed}")
+        if random_block_size:
+            print(f"随机块大小范围: {block_size} - {max_block_size or 1024} 字节")
     except KeyboardInterrupt:
         print("\n操作被用户中断")
         sys.exit(1)
